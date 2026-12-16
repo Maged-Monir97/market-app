@@ -1,5 +1,5 @@
 // Service worker: keeps the app opening even without internet.
-const CACHE = 'market-v2';
+const CACHE = 'market-v3';
 const SHELL = ['./', './index.html', './app.js', './seed.js', './config.js', './manifest.webmanifest',
   './icon-192.png', './icon-512.png'];
 

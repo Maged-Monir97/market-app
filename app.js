@@ -19,8 +19,10 @@ const LS = {
   del(k) { try { localStorage.removeItem('mk_' + k); } catch (e) {} }
 };
 
-const DEFAULTS = { userName: '', shopName: 'السوبر ماركت', dangerDays: 7, warnDays: 30, arabicDigits: false, bigText: false };
+const DEFAULTS = { userName: '', shopName: 'سوبر ماركت الكابتن', dangerDays: 7, warnDays: 30, arabicDigits: false, bigText: false };
 let settings = Object.assign({}, DEFAULTS, LS.get('settings', {}));
+if (settings.shopName === 'السوبر ماركت') settings.shopName = DEFAULTS.shopName;
+const PRESET_NAMES = ['هاني', 'رأفت'];
 function saveSettings() { LS.set('settings', settings); applySettings(); }
 function applySettings() {
   document.documentElement.classList.toggle('big', !!settings.bigText);
@@ -441,10 +443,14 @@ function expTag(p) {
   const d = daysUntil(p.expiry_date);
   return '<span class="tag ' + (st === 'warn' ? 'warn' : 'bad') + '">' + (st === 'expired' ? 'منتهي' : relDays(d)) + '</span>';
 }
+function stockTag(p) {
+  if (p.stock == null) return '';
+  return Number(p.stock) <= 0 ? '<span class="tag bad">الكمية خلصت</span>' : '<span class="tag ok">موجود ' + fmtNum(p.stock) + '</span>';
+}
 function productRow(p) {
   return '<button class="prow" data-id="' + esc(p.id) + '"><div class="pmain"><div class="pname">' + esc(p.name) +
     (p.size ? ' <span class="psize">' + esc(p.size) + '</span>' : '') + '</div><div class="psub">' + esc(p.category || '') +
-    expTag(p) + (isLow(p) ? '<span class="tag info">ناقص</span>' : '') + (/راجع/.test(p.notes || '') ? '<span class="tag warn">راجع</span>' : '') +
+    expTag(p) + stockTag(p) + (isLow(p) ? '<span class="tag info">ناقص</span>' : '') + (/راجع/.test(p.notes || '') ? '<span class="tag warn">راجع</span>' : '') +
     '</div></div><div class="pprice">' + priceHtml(p) + '</div></button>';
 }
 const salesOn = day => S.sales.filter(s => ymd(new Date(s.created_at)) === day);
@@ -611,6 +617,7 @@ function openProduct(id, preset) {
     '<label class="check"><input type="checkbox" name="no_expiry" ' + (p.no_expiry ? 'checked' : '') + '> الصنف ده مالوش تاريخ صلاحية</label></div>' +
     '<div class="row2"><label class="fld"><span>الكمية الموجودة</span><input name="stock" inputmode="decimal" value="' + esc(numVal(p.stock)) + '" placeholder="من آخر جرد"></label>' +
     '<label class="fld"><span>نبّهني لو قلّ عن</span><input name="min_stock" inputmode="decimal" value="' + esc(numVal(p.min_stock)) + '" placeholder="—"></label></div>' +
+    (prev ? '<button type="button" class="btn wide" data-act="stockin">📦 إضافة كمية — بضاعة جديدة وصلت</button>' : '') +
     '<label class="check toggle"><input type="checkbox" name="needs_restock" ' + (p.needs_restock ? 'checked' : '') + '> ناقص — محتاجين نجيبه</label>' +
     '<label class="fld"><span>ملاحظات</span><textarea name="notes" rows="2">' + esc(p.notes || '') + '</textarea></label>' +
     (prev && prev.updated_at ? '<div class="meta">آخر تعديل: ' + esc(prev.updated_by || '—') + ' · ' + ago(prev.updated_at) + '</div>' : '') +
@@ -634,6 +641,7 @@ function openProduct(id, preset) {
     if (act === 'clear-date') { f.expiry_date.value = ''; upd(); }
     else if (act === 'dup') { closeModal(); setTimeout(() => openProduct(null, { name: p.name, category: p.category, unit: p.unit }), 250); }
     else if (act === 'hist') showPriceHistory(p);
+    else if (act === 'stockin') { if (await stockInDialog(prev)) closeModal(); }
     else if (act === 'del') {
       if (await confirmDlg('حذف الصنف؟', 'هيتمسح "' + esc(pLabel(p)) + '" من كل الموبايلات.', 'احذف', true)) { del('products', { id: p.id }); closeModal(); toast('اتمسح'); }
     }
@@ -672,6 +680,39 @@ function setExpiryDialog(p) {
     title: 'تاريخ صلاحية جديد', body: '<p class="muted sm">' + esc(pLabel(p)) + '</p><label class="fld"><span>التاريخ المكتوب على العبوة</span><input type="date" id="nd" value=""></label>',
     actions: [{ label: 'حفظ', cls: 'pri', value: el => { const v = el.querySelector('#nd').value; if (!v) { toast('اختار التاريخ', 'bad'); return false; } return v; } }, { label: 'رجوع', value: null }]
   }).then(v => { if (v) { saveProduct(Object.assign({}, p, { expiry_date: v, no_expiry: false }), p); toast('اتحفظ ✓'); } });
+}
+function stockInDialog(p, opts) {
+  opts = opts || {};
+  return dialog({
+    title: opts.title || 'إضافة كمية (بضاعة جديدة)',
+    body: '<p class="muted sm">' + esc(pLabel(p)) + ' · الموجود دلوقتي: <b>' + (p.stock == null ? 'مش متسجل' : fmtNum(p.stock)) + '</b></p>' +
+      '<label class="fld"><span>الكمية اللي وصلت' + (p.unit === 'كيلو' ? ' (بالكيلو)' : '') + (opts.optional ? ' (اختياري)' : '') + '</span><input id="sq" inputmode="decimal" placeholder="0"></label>' +
+      '<div class="quick" id="sqq">' + [1, 6, 12, 24].map(n => '<button type="button" data-n="' + n + '">+' + digits(n) + '</button>').join('') + '</div>' +
+      '<div class="row2"><label class="fld"><span>تاريخ الصلاحية الجديد</span><input id="se" type="date"></label>' +
+      '<label class="fld"><span>سعر الشراء</span><input id="sb" inputmode="decimal" placeholder="اختياري" value="' + esc(numVal(p.buy_price)) + '"></label></div>' +
+      '<div class="hint ok" id="sh"></div>',
+    onMount(el) {
+      const sq = el.querySelector('#sq'), sh = el.querySelector('#sh');
+      const show = () => { const q = parseNum(sq.value); sh.textContent = q ? 'الموجود هيبقى: ' + fmtNum((Number(p.stock) || 0) + q) : ''; };
+      sq.addEventListener('input', show);
+      el.querySelector('#sqq').addEventListener('click', e => { const b = e.target.closest('[data-n]'); if (!b) return; sq.value = round2((parseNum(sq.value) || 0) + Number(b.dataset.n)); show(); });
+    },
+    actions: [{ label: opts.ok || 'إضافة', cls: 'pri', value: el => {
+      const q = parseNum(el.querySelector('#sq').value);
+      if ((!q || q <= 0) && !opts.optional) { toast('اكتب الكمية اللي وصلت', 'bad'); return false; }
+      return { q: q > 0 ? q : 0, e: el.querySelector('#se').value || null, b: parseNum(el.querySelector('#sb').value) };
+    } }, { label: 'رجوع', value: null }]
+  }).then(v => {
+    if (!v) return false;
+    const cur = S.products.find(x => x.id === p.id) || p;
+    const upd = { needs_restock: false };
+    if (v.q > 0) upd.stock = round2((Number(cur.stock) || 0) + v.q);
+    if (v.e) { upd.expiry_date = v.e; upd.no_expiry = false; }
+    if (v.b != null) upd.buy_price = v.b;
+    saveProduct(Object.assign({}, cur, upd), cur);
+    toast(v.q > 0 ? 'اتضاف ' + fmtNum(v.q) + ' — الموجود دلوقتي: ' + fmtNum(upd.stock) + ' ✓' : 'اتشال من النواقص ✓');
+    return true;
+  });
 }
 const ExpiryView = {
   mode: null,
@@ -1069,10 +1110,24 @@ const BillView = {
     if (!S.bill.items.length) return;
     const t = billTotal();
     write('sales', { id: uuid(), created_at: nowIso(), created_by: me(), total: t, paid: parseNum(S.bill.paid), items: S.bill.items.map(it => ({ pid: it.pid, name: it.name, size: it.size, unit: it.unit, price: it.price, qty: it.qty })) });
+    adjustStock(S.bill.items, -1);
     S.bill = { items: [], paid: '' }; saveBill(); this.update();
     toast('اتحفظ البيع: ' + money(t) + ' ✓');
   }
 };
+
+// Sales subtract from stock (and a deleted bill puts it back) — only for products whose stock is tracked.
+function adjustStock(items, sign) {
+  const dec = {};
+  (items || []).forEach(it => { if (it.pid) dec[it.pid] = (dec[it.pid] || 0) + (Number(it.qty) || 0); });
+  const t = nowIso(), rows = [];
+  for (const id in dec) {
+    const p = S.products.find(x => x.id === id);
+    if (!p || p.stock == null) continue;
+    rows.push(cleanProduct(Object.assign({}, p, { stock: Math.max(0, round2(Number(p.stock) + sign * dec[id])), updated_at: t, updated_by: me() })));
+  }
+  if (rows.length) write('products', rows);
+}
 
 /* ---------- More ---------- */
 const MENU = [
@@ -1108,7 +1163,8 @@ SUBS.sales = {
     $('#sseg').onclick = e => { const b = e.target.closest('[data-p]'); if (b) { S.salesPeriod = b.dataset.p; this.update(); } };
     $('#sbody').addEventListener('click', async e => {
       const b = e.target.closest('[data-del]'); if (!b) return;
-      if (await confirmDlg('حذف الفاتورة؟', 'الفاتورة دي هتتمسح من المبيعات.', 'احذف', true)) { del('sales', { id: b.dataset.del }); toast('اتمسحت'); }
+      const sale = S.sales.find(x => x.id === b.dataset.del);
+      if (await confirmDlg('حذف الفاتورة؟', 'الفاتورة دي هتتمسح من المبيعات، والكميات هترجع للمخزون.', 'احذف', true)) { if (sale) adjustStock(sale.items, 1); del('sales', { id: b.dataset.del }); toast('اتمسحت'); }
     });
     this.update();
   },
@@ -1155,11 +1211,7 @@ SUBS.restock = {
     });
     $('#rlist').addEventListener('click', e => {
       const b = e.target.closest('[data-done]'); if (!b) return; const p = S.products.find(x => x.id === b.dataset.done); if (!p) return;
-      const lowByStock = p.stock != null && p.min_stock != null && Number(p.stock) <= Number(p.min_stock);
-      if (lowByStock) {
-        dialog({ title: 'اتجاب ✓', body: '<p class="muted sm">' + esc(pLabel(p)) + '</p><label class="fld"><span>الكمية الموجودة دلوقتي</span><input id="ns" inputmode="decimal" value="' + esc(numVal(p.stock)) + '"></label>', actions: [{ label: 'حفظ', cls: 'pri', value: el => parseNum(el.querySelector('#ns').value) }, { label: 'رجوع', value: null }] })
-          .then(v => { if (v != null) saveProduct(Object.assign({}, p, { needs_restock: false, stock: v }), p); });
-      } else saveProduct(Object.assign({}, p, { needs_restock: false }), p);
+      stockInDialog(p, { title: 'اتجاب ✓', ok: 'حفظ', optional: true });
     });
     $('#rwa').onclick = () => { const t = this.text(); if (!t) return toast('القائمة فاضية'); shareWhatsApp(t); };
     $('#rcopy').onclick = () => { const t = this.text(); if (!t) return toast('القائمة فاضية'); copyText(t); };
@@ -1283,6 +1335,7 @@ SUBS.help = {
   mount(el) {
     el.innerHTML = '<div class="pad help"><div class="card">' +
       '<h4>🔎 الأصناف</h4><p>اكتب أي جزء من اسم الصنف وهيطلعلك على طول، حتى لو كتبت "جبنه" أو "جبنة". دوس على الصنف علشان تغيّر سعره أو أي حاجة فيه. كل حجم صنف لوحده (رودس ٢٥٠ و رودس ٥٠٠).</p>' +
+      '<h4>📦 الكميات</h4><p>لما بضاعة جديدة توصل، افتح الصنف ودوس «إضافة كمية» واكتب العدد اللي وصل (وتاريخ الصلاحية الجديد لو حابب). الكمية بتقل لوحدها مع كل فاتورة بتتحفظ، والجرد بيظبطها بالعدد الحقيقي.</p>' +
       '<h4>⏰ الصلاحية</h4><p>حط تاريخ الصلاحية لكل صنف. التطبيق بيعلّم باللون الأحمر اللي فاضل عليه أسبوع، والأصفر اللي فاضل عليه شهر. لما الصنف يخلص وتجيبوا جديد، دوس "تاريخ جديد". لو خلص ومش هتجيبوه دلوقتي، دوس "خلص".</p>' +
       '<h4>📋 الجرد</h4><p>دوس "ابدأ جرد جديد"، واكتب عدد كل صنف. الإجمالي بيتحسب لوحده. ممكن كل واحد فيكم يمسك قسم ويجرد من موبايله في نفس الوقت، والأرقام بتتجمع. في الآخر دوس "إنهاء الجرد".</p>' +
       '<h4>🧾 الفاتورة</h4><p>دوّر على الصنف ودوس عليه يتضاف. الحاجات اللي بالكيلو بتسألك على الوزن أو المبلغ. اكتب الزبون دفع كام وهيقولك الباقي. دوس "حفظ البيع" علشان تتسجل في المبيعات.</p>' +
@@ -1314,10 +1367,10 @@ function renderLogin(err) {
 }
 function ensureName() {
   if (settings.userName) return startApp();
-  const names = [...new Set(S.products.map(p => p.updated_by).concat(S.sales.map(s => s.created_by)).filter(n => n && n !== 'مجهول'))].slice(0, 6);
+  const names = [...new Set(PRESET_NAMES.concat(S.products.map(p => p.updated_by), S.sales.map(s => s.created_by)).filter(n => n && n !== 'مجهول' && n !== 'الدفتر'))].slice(0, 6);
   $('#app').innerHTML = '<div class="auth"><img class="logo" src="icon-192.png" alt=""><h2>أهلاً 👋</h2><p>إنت مين؟ اسمك هيظهر على التعديلات والمبيعات اللي بتعملها من الموبايل ده.</p>' +
     (names.length ? '<div class="names">' + names.map(n => '<button class="chip" data-n="' + esc(n) + '">' + esc(n) + '</button>').join('') + '</div>' : '') +
-    '<form class="form" id="nf"><label class="fld"><span>اسمك</span><input name="n" required placeholder="مثلا: محمد"></label><button class="btn pri wide" type="submit">يلا نبدأ</button></form></div>';
+    '<form class="form" id="nf"><label class="fld"><span>اسمك</span><input name="n" required placeholder="مثلا: هاني"></label><button class="btn pri wide" type="submit">يلا نبدأ</button></form></div>';
   const done = n => { n = (n || '').trim(); if (!n) return; settings.userName = n; saveSettings(); startApp(); };
   $('#app').addEventListener('click', e => { const b = e.target.closest('[data-n]'); if (b) done(b.dataset.n); });
   $('#nf').addEventListener('submit', e => { e.preventDefault(); done(e.target.n.value); });
