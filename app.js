@@ -7,7 +7,7 @@
 const CFG = window.APP_CONFIG || {};
 const REMOTE = !!(CFG.SUPABASE_URL && CFG.SUPABASE_ANON_KEY);
 const SEED = window.SEED_PRODUCTS || [];
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const SUPABASE_JS = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -407,6 +407,194 @@ function downloadFile(name, content, type) {
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
 }
 const csv = rows => '﻿' + rows.map(r => r.map(v => { const s = v == null ? '' : String(v); return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(',')).join('\r\n');
+
+/* ---------------- price list PDF ----------------
+ * Each A4 page is drawn on a canvas (the browser shapes Arabic and lays out RTL correctly), then
+ * the pages are packed into a PDF by a tiny writer below — no library, works offline.
+ * Two price tables per page, side by side, read right column first. Arabic-Indic digits throughout. */
+const PDF_W = 1654, PDF_H = 2339;              // A4 at 200 dpi
+const arNum = n => new Intl.NumberFormat('ar-EG', { maximumFractionDigits: 2, useGrouping: true }).format(n);
+const arDigits = s => String(s).replace(/[0-9]/g, d => AR[d]);
+
+async function exportPriceList() {
+  const items = S.products.filter(p => p && p.name).slice().sort(byName);
+  if (!items.length) { toast('مفيش أصناف لسه', 'bad'); return; }
+  toast('بيتجهّز ملف الـ PDF…');
+  try {
+    if (document.fonts && document.fonts.load) {
+      await Promise.all(['400', '600', '700', '800'].map(w => document.fonts.load(w + ' 30px Cairo', 'قائمة ٠١٢')).concat([document.fonts.ready])).catch(() => {});
+    }
+    const pages = drawPriceListPages(items);
+    const jpegs = [];
+    for (const c of pages) jpegs.push(await canvasJpeg(c));
+    const blob = buildPdf(jpegs, PDF_W, PDF_H);
+    const name = 'price-list-' + today() + '.pdf';
+    const file = typeof File === 'function' ? new File([blob], name, { type: 'application/pdf' }) : null;
+    const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (ios && file && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: 'قائمة الأسعار' }); return; } catch (e) { if (e && e.name === 'AbortError') return; }
+    }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+    toast('اتعمل ملف PDF ✓ (' + digits(pages.length) + ' صفحة)');
+  } catch (err) {
+    console.warn(err); toast('حصلت مشكلة في عمل الملف', 'bad');
+  }
+}
+
+function drawPriceListPages(items) {
+  const W = PDF_W, H = PDF_H, k = W / 1240;     // design on a 1240-wide grid
+  const M = 64 * k, GAP = 34 * k;
+  const HEAD = 188 * k, FOOT = 72 * k, TH = 52 * k, RH = 40 * k;
+  const colW = (W - 2 * M - GAP) / 2;
+  const numW = 64 * k, priceW = 130 * k;
+  const perCol = Math.floor((H - HEAD - FOOT - TH - 8 * k) / RH);
+  const perPage = perCol * 2;
+  const total = Math.ceil(items.length / perPage);
+  const C = { pri: '#17694a', pri2: '#0e4f37', soft: '#eef6f1', line: '#dfe7e2', ink: '#1c2721', muted: '#6b756e', zebra: '#f6f9f7' };
+  const font = (w, px) => w + ' ' + Math.round(px * k) + 'px Cairo, "Noto Naskh Arabic", "Segoe UI", Tahoma, sans-serif';
+  const shop = settings.shopName || DEFAULTS.shopName;
+  const d = new Date();
+  const dateTxt = arDigits(d.getDate() + ' / ' + (d.getMonth() + 1) + ' / ' + d.getFullYear());
+  const pages = [];
+
+  for (let pi = 0; pi < total; pi++) {
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    const x = cv.getContext('2d');
+    x.fillStyle = '#fff'; x.fillRect(0, 0, W, H);
+    x.direction = 'rtl'; x.textBaseline = 'middle';
+
+    // ---- header
+    x.fillStyle = C.pri; x.fillRect(0, 0, W, 14 * k);
+    x.textAlign = 'right'; x.fillStyle = C.ink; x.font = font(800, 52);
+    x.fillText(shop, W - M, 74 * k);
+    x.fillStyle = C.pri; x.font = font(700, 30);
+    x.fillText('قائمة الأسعار', W - M, 132 * k);
+    x.textAlign = 'left'; x.fillStyle = C.muted; x.font = font(600, 22);
+    x.direction = 'rtl';
+    x.fillText('التاريخ: ' + dateTxt, M, 78 * k);
+    x.fillText('عدد الأصناف: ' + arNum(items.length), M, 120 * k);
+    x.strokeStyle = C.line; x.lineWidth = 2 * k;
+    x.beginPath(); x.moveTo(M, HEAD - 22 * k); x.lineTo(W - M, HEAD - 22 * k); x.stroke();
+
+    // ---- two tables: right column first, then left
+    const slice = items.slice(pi * perPage, (pi + 1) * perPage);
+    for (let ci = 0; ci < 2; ci++) {
+      const rows = slice.slice(ci * perCol, (ci + 1) * perCol);
+      if (!rows.length) continue;
+      const right = W - M - ci * (colW + GAP), left = right - colW;
+      const top = HEAD;
+      // header row
+      roundRect(x, left, top, colW, TH, 10 * k, C.pri);
+      x.fillStyle = '#fff'; x.font = font(700, 21);
+      x.textAlign = 'center'; x.fillText('م', right - numW / 2, top + TH / 2);
+      x.textAlign = 'right'; x.fillText('الصنف', right - numW - 10 * k, top + TH / 2);
+      x.textAlign = 'center'; x.fillText('السعر (ج)', left + priceW / 2, top + TH / 2);
+      // body
+      rows.forEach((p, ri) => {
+        const y = top + TH + ri * RH, cy = y + RH / 2;
+        if (ri % 2 === 1) { x.fillStyle = C.zebra; x.fillRect(left, y, colW, RH); }
+        x.fillStyle = C.muted; x.font = font(600, 17); x.textAlign = 'center';
+        x.fillText(arNum(pi * perPage + ci * perCol + ri + 1), right - numW / 2, cy);
+        // name (+ size, lighter), shrunk to fit then ellipsized
+        const nameRight = right - numW - 10 * k, nameMax = colW - numW - priceW - 22 * k;
+        drawName(x, arDigits(p.name), p.size ? arDigits(p.size) : '', nameRight, cy, nameMax, k, C, font);
+        x.textAlign = 'center'; x.direction = 'rtl';
+        const price = p.sell_price == null || p.sell_price === '' ? null : Number(p.sell_price);
+        x.fillStyle = price == null ? C.muted : C.ink; x.font = font(700, 20);
+        x.fillText(price == null ? '—' : arNum(round2(price)), left + priceW / 2, cy);
+        x.strokeStyle = C.line; x.lineWidth = 1 * k;
+        x.beginPath(); x.moveTo(left, y + RH); x.lineTo(right, y + RH); x.stroke();
+      });
+      // column separators + frame
+      const bottom = top + TH + rows.length * RH;
+      x.strokeStyle = C.line; x.lineWidth = 1.2 * k;
+      x.beginPath();
+      x.moveTo(right - numW, top + TH); x.lineTo(right - numW, bottom);
+      x.moveTo(left + priceW, top + TH); x.lineTo(left + priceW, bottom);
+      x.stroke();
+      x.lineWidth = 1.6 * k; x.strokeStyle = '#cfdad3';
+      x.beginPath(); x.moveTo(left, top + TH); x.lineTo(left, bottom); x.lineTo(right, bottom); x.lineTo(right, top + TH); x.stroke();
+    }
+
+    // ---- footer
+    x.strokeStyle = C.line; x.lineWidth = 1.5 * k;
+    x.beginPath(); x.moveTo(M, H - FOOT); x.lineTo(W - M, H - FOOT); x.stroke();
+    x.fillStyle = C.muted; x.font = font(600, 19); x.textAlign = 'center';
+    x.fillText('صفحة ' + arNum(pi + 1) + ' من ' + arNum(total), W / 2, H - FOOT / 2);
+    x.textAlign = 'right'; x.fillText(shop, W - M, H - FOOT / 2);
+    x.textAlign = 'left'; x.fillText(dateTxt, M, H - FOOT / 2);
+    pages.push(cv);
+  }
+  return pages;
+}
+
+function drawName(x, name, size, rightX, cy, maxW, k, C, font) {
+  x.direction = 'rtl'; x.textAlign = 'right';
+  let px = 20;
+  const fit = () => {
+    x.font = font(600, px); const nw = x.measureText(name).width;
+    x.font = font(400, px * 0.82); const sw = size ? x.measureText('  ' + size).width : 0;
+    return { nw, sw };
+  };
+  let m = fit();
+  while (m.nw + m.sw > maxW && px > 15) { px -= 1; m = fit(); }
+  let shown = name;
+  if (m.nw + m.sw > maxW) {
+    x.font = font(600, px);
+    const room = maxW - m.sw - x.measureText('…').width;
+    while (shown.length > 1 && x.measureText(shown).width > room) shown = shown.slice(0, -1);
+    shown = shown.trim() + '…';
+  }
+  x.font = font(600, px); x.fillStyle = C.ink;
+  x.fillText(shown, rightX, cy);
+  if (size) {
+    const w = x.measureText(shown).width;
+    x.font = font(400, px * 0.82); x.fillStyle = C.muted;
+    x.fillText(size, rightX - w - 10 * k, cy);
+  }
+}
+
+function roundRect(x, l, t, w, h, r, fill) {
+  x.beginPath();
+  x.moveTo(l + r, t); x.lineTo(l + w - r, t); x.quadraticCurveTo(l + w, t, l + w, t + r);
+  x.lineTo(l + w, t + h); x.lineTo(l, t + h); x.lineTo(l, t + r); x.quadraticCurveTo(l, t, l + r, t);
+  x.closePath(); x.fillStyle = fill; x.fill();
+}
+
+function canvasJpeg(cv) {
+  return new Promise((res, rej) => cv.toBlob(b => b ? b.arrayBuffer().then(buf => res(new Uint8Array(buf)), rej) : rej(new Error('toBlob')), 'image/jpeg', 0.9));
+}
+
+/** Minimal PDF writer: one full-page JPEG per page (A4 portrait). */
+function buildPdf(jpegs, pxW, pxH) {
+  const PW = 595.28, PH = 841.89;
+  const enc = new TextEncoder(); const parts = []; let len = 0; const offsets = [];
+  const put = s => { const b = typeof s === 'string' ? enc.encode(s) : s; parts.push(b); len += b.length; };
+  put('%PDF-1.4\n%\u00e2\u00e3\u00cf\u00d3\n');
+  const n = jpegs.length;
+  const kids = jpegs.map((_, i) => (3 + i * 3) + ' 0 R').join(' ');
+  offsets[1] = len; put('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+  offsets[2] = len; put('2 0 obj\n<< /Type /Pages /Kids [' + kids + '] /Count ' + n + ' >>\nendobj\n');
+  jpegs.forEach((img, i) => {
+    const pg = 3 + i * 3, ct = pg + 1, im = pg + 2;
+    offsets[pg] = len;
+    put(pg + ' 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + PW + ' ' + PH + '] /Resources << /XObject << /Im' + i + ' ' + im + ' 0 R >> >> /Contents ' + ct + ' 0 R >>\nendobj\n');
+    const content = 'q ' + PW + ' 0 0 ' + PH + ' 0 0 cm /Im' + i + ' Do Q';
+    offsets[ct] = len;
+    put(ct + ' 0 obj\n<< /Length ' + content.length + ' >>\nstream\n' + content + '\nendstream\nendobj\n');
+    offsets[im] = len;
+    put(im + ' 0 obj\n<< /Type /XObject /Subtype /Image /Width ' + pxW + ' /Height ' + pxH + ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + img.length + ' >>\nstream\n');
+    put(img); put('\nendstream\nendobj\n');
+  });
+  const count = 3 + n * 3;
+  const xref = len;
+  let xr = 'xref\n0 ' + count + '\n0000000000 65535 f \n';
+  for (let i = 1; i < count; i++) xr += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
+  put(xr + 'trailer\n<< /Size ' + count + ' /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n');
+  return new Blob(parts, { type: 'application/pdf' });
+}
 
 /* ---------------- product helpers ---------------- */
 function allCategories() {
@@ -1135,7 +1323,8 @@ const MENU = [
   { id: 'restock', icon: ICON.cart, t: 'النواقص', s: 'الحاجات اللي محتاجين نجيبها — وابعتها واتساب' },
   { id: 'prices', icon: ICON.tag, t: 'سجل تغيير الأسعار', s: 'مين غيّر سعر إيه وإمتى' },
   { id: 'cats', icon: ICON.folder, t: 'الأقسام', s: 'تغيير اسم قسم أو دمج قسمين' },
-  { id: 'data', icon: ICON.save, t: 'استيراد وتصدير', s: 'أصناف الدفتر، Excel، نسخة احتياطية' },
+  { id: 'pdf', icon: ICON.tag, t: 'قائمة الأسعار PDF', s: 'كل الأصناف بأسعارها في ملف PDF مرتّب للطباعة أو الواتساب' },
+  { id: 'data', icon: ICON.save, t: 'استيراد وتصدير', s: 'أصناف الدفتر، Excel، PDF، نسخة احتياطية' },
   { id: 'settings', icon: ICON.gear, t: 'الإعدادات', s: 'اسمك، تنبيه الصلاحية، حجم الخط' },
   { id: 'help', icon: ICON.help, t: 'طريقة الاستخدام', s: 'شرح سريع لكل حاجة' }
 ];
@@ -1144,7 +1333,7 @@ const MoreView = {
     this.el = el;
     if (!S.sub) {
       el.innerHTML = '<div class="menu">' + MENU.map(m => '<button data-sub="' + m.id + '"><span class="mi">' + m.icon + '</span><span><b>' + m.t + '</b><span>' + m.s + '</span></span></button>').join('') + '</div><p class="muted sm center">الإصدار ' + VERSION + (settings.userName ? ' · مسجّل باسم ' + esc(settings.userName) : '') + '</p>';
-      el.onclick = e => { const b = e.target.closest('[data-sub]'); if (b) openSub(b.dataset.sub); };
+      el.onclick = e => { const b = e.target.closest('[data-sub]'); if (!b) return; if (b.dataset.sub === 'pdf') exportPriceList(); else openSub(b.dataset.sub); };
       return;
     }
     const m = MENU.find(x => x.id === S.sub);
@@ -1272,6 +1461,7 @@ SUBS.data = {
       const b = e.target.closest('[data-d]'); if (!b) return; const a = b.dataset.d;
       if (a === 'seed') importSeed();
       else if (a === 'csv') downloadFile('asnaf-' + today() + '.csv', csv([['الاسم', 'الحجم', 'القسم', 'الوحدة', 'سعر البيع', 'سعر الشراء', 'الكمية الموجودة', 'تاريخ الصلاحية', 'ناقص', 'ملاحظات']].concat(S.products.slice().sort((x, y) => (x.category || '').localeCompare(y.category || '', 'ar') || byName(x, y)).map(p => [p.name, p.size, p.category, p.unit, p.sell_price, p.buy_price, p.stock, p.expiry_date, p.needs_restock ? 'نعم' : '', p.notes]))), 'text/csv;charset=utf-8');
+      else if (a === 'pdf') exportPriceList();
       else if (a === 'json') downloadFile('backup-' + today() + '.json', JSON.stringify({ app: 'market', version: VERSION, exported_at: nowIso(), products: S.products, stock_counts: S.counts, sales: S.sales }, null, 1), 'application/json');
       else if (a === 'restore') $('#rfile').click();
       else if (a === 'cache') { if (await confirmDlg('مسح البيانات من الموبايل ده؟', REMOTE ? 'البيانات اللي على السيرفر مش هتتمسح، هتتحمل تاني من الأول.' : 'في الوضع التجريبي ده هيمسح كل الأصناف والجرد والمبيعات من الجهاز.', 'امسح', true)) { ['products', 'counts', 'countItems', 'sales', 'priceHistory', 'seeded'].forEach(k => LS.del(k)); location.reload(); } }
@@ -1294,6 +1484,7 @@ SUBS.data = {
     this.el.innerHTML = '<div class="menu">' +
       '<button data-d="seed"' + (rem ? '' : ' disabled style="opacity:.6"') + '><span class="mi">' + ICON.box + '</span><span><b>إضافة أصناف الدفتر</b><span>' + (rem ? digits(rem) + ' صنف من الدفتر لسه متضافوش' : 'كل أصناف الدفتر متضافة ✓') + '</span></span></button>' +
       '<button data-d="csv"><span class="mi">' + ICON.save + '</span><span><b>تصدير الأصناف (Excel)</b><span>ملف CSV بيفتح على Excel أو Google Sheets</span></span></button>' +
+      '<button data-d="pdf"><span class="mi">' + ICON.tag + '</span><span><b>قائمة الأسعار (PDF)</b><span>اسم الصنف وسعره بس، جدولين في كل صفحة</span></span></button>' +
       '<button data-d="json"><span class="mi">' + ICON.save + '</span><span><b>نسخة احتياطية كاملة</b><span>الأصناف والجرد والمبيعات في ملف واحد</span></span></button>' +
       '<button data-d="restore"><span class="mi">' + ICON.folder + '</span><span><b>استرجاع الأصناف من نسخة احتياطية</b><span>اختار ملف backup</span></span></button>' +
       '<button data-d="cache"><span class="mi">' + ICON.gear + '</span><span><b>مسح البيانات من الموبايل ده</b><span>' + (REMOTE ? 'لو فيه مشكلة في التحميل' : 'يبدأ من الأول') + '</span></span></button>' +
